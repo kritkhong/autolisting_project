@@ -11,6 +11,7 @@ from natsort import natsorted
 from datetime import datetime
 from pathlib import Path
 from paddleocr import PaddleOCR, draw_ocr
+from paddleocr.paddleocr import BASE_DIR
 from PIL import Image, ImageDraw
 from dotenv import dotenv_values
 from openai import OpenAI
@@ -19,10 +20,12 @@ from openpyxl import load_workbook
 
 # Adjustable variable
 img_size = 500
-# stock_code = f'{stock_name}{stock_no:04}'
-stock_name = datetime.now().strftime(r'%d%m%y')
+
+# stock_name = datetime.now().strftime(r'%d%m%y_%H%M')
+stock_name = input("Specify stock name's prefix: ")
 stock_no = 1
-item_count = 10
+item_count = 30
+AI_gen_text = False
 
 
 # User's input
@@ -44,17 +47,21 @@ def batch_resize_imgs(folder_path: Path, img_size: int) -> Path:
     for item in folder_path.iterdir():
         try:
             im = Image.open(item)
-        except (PIL.UnidentifiedImageError, IsADirectoryError):
-            continue
-        ratio = min(im.size)/img_size if min(im.size) > img_size else 1
-        size = (int(im.width / ratio), int(im.height / ratio))
-        resized_img = im.resize(size)
-        output_name = f'{result_folder}/{item.stem}.jpg'
-        resized_img.save(output_name)
+            ratio = min(im.size) / img_size if min(im.size) > img_size else 1
+            size = (int(im.width / ratio), int(im.height / ratio))
+            resized_img = im.resize(size)
+            output_name = f'{result_folder}/{item.stem}.jpg'
+            resized_img.save(output_name)
+        except PIL.UnidentifiedImageError:
+            print(f"[INFO] Skipping file {item}: Unidentified image error.")
+        except IsADirectoryError:
+            print(f"[INFO] Skipping directory {item}.")
+        except Exception as e:
+            print(f"[ERROR] Error processing file {item}: {e}")
     return result_folder
 
 
-def create_caption(item: Path, code_list: list, dummy=False) -> list:
+def create_caption(item: Path, code_list: list, dummy=False) -> dict:
     output = {}
     if len(code_list) == 1:
         caption = single_caption(item, dummy)
@@ -115,6 +122,7 @@ def read_code_price(item: Path, code_prefix: str, ocr, draw=False) -> list:
     for box_c, code in code_list:
         if draw:
             draw_box(box_c, 'CODE', (3, 252, 252), item)
+        text_height = box_c[3][1] - box_c[0][1]
         if price_list:
             x1 = [p[0] for p in box_c]
             y1 = [p[1] for p in box_c]
@@ -122,6 +130,8 @@ def read_code_price(item: Path, code_prefix: str, ocr, draw=False) -> list:
             min_dist = float('inf')
             pair_price = []
             for box_p, price in price_list:
+                if box_p[3][1] - box_p[0][1] < 0.7 * text_height:
+                    continue  # text too small likely to be noise in photo
                 x2 = [p[0] for p in box_p]
                 y2 = [p[1] for p in box_p]
                 price_center = [sum(x2)/4, sum(y2)/4]
@@ -129,9 +139,12 @@ def read_code_price(item: Path, code_prefix: str, ocr, draw=False) -> list:
                 if distance < min_dist:
                     min_dist = distance
                     pair_price = [price_center, price]
-            if draw:
-                draw_line(code_center, pair_price[0], item)
-            output.append([code, pair_price[1]])
+            if pair_price:
+                if draw:
+                    draw_line(code_center, pair_price[0], item)
+                output.append([code, pair_price[1]])
+            else:
+                output.append([code, None])
         else:
             output.append([code, None])
 
@@ -143,6 +156,7 @@ def read_code_price(item: Path, code_prefix: str, ocr, draw=False) -> list:
 def draw_box(box: list, text: str, color: tuple, img: Path):
     with Image.open(img) as im:
         draw = ImageDraw.Draw(im)
+        # print(box[0], box[1], box[2], box[3])
         draw.text([box[0][0], box[0][1]-15], text, fill=color,
                   font_size=12, stroke_width=1, stroke_fill=(0, 0, 0))
         draw.line(box[0]+box[1], fill=color, width=1)
@@ -215,9 +229,7 @@ def single_caption(item: Path, dummy: bool) -> str:
 def multi_captions(item: Path, code_list: list, dummy: bool) -> dict:
     ##### FOR TESTING #####
     if dummy:
-        test_dict = {}
-        for code in code_list:
-            test_dict[code] = "--test caption--"
+        test_dict = {code: "--test caption--" for code in code_list}
         return test_dict
     #######################
     img_path = str(item)
@@ -278,14 +290,14 @@ def json_trim(string: str) -> str:
 def is_similar_img(img1: Path, img2: Path) -> bool:
     hash0 = imagehash.average_hash(Image.open(img1))
     hash1 = imagehash.average_hash(Image.open(img2))
-    cutoff = 5  # maximum bits that could be different between the hashes.
+    cutoff = 12  # maximum bits that could be different between the hashes.
     return ((hash0 - hash1) < cutoff)
 
 
 def img_rename(img: Path, code_list: list) -> Path:
-    list = natsorted(code_list)
-    if (list[0]):
-        new_img = img.parent / ('_'.join(list) + img.suffix)
+    sorted_codes = natsorted(code_list)
+    if (sorted_codes[0]):
+        new_img = img.parent / ('_'.join(sorted_codes) + img.suffix)
     while (new_img.exists()):
         if (str(new_img) != str(img)):  # other file having this name(code) already exist
             if (is_similar_img(new_img, img)):  # same images
@@ -302,49 +314,135 @@ def img_rename(img: Path, code_list: list) -> Path:
     return new_img
 
 
-## MAIN FUCTION ##
+def is_duplicate(cur_img_hash, cp_list: list, img_hash: dict, code_repeat: dict) -> bool:
+    cutoff = 12
+    for code, _ in cp_list:
+        if code not in code_repeat:
+            return False
 
-ocr = PaddleOCR(lang='en', show_log=False)
-##########################################
-## force PaddleOCR to use det_lang='ml' ##
-## see paddleocr.py line 646            ##
-##########################################
+        for i in range(code_repeat[code]):
+            if i == 0:
+                compare_code = code
+            else:
+                compare_code = f'{code}#{i+1}'
+
+            if (img_hash[compare_code] - cur_img_hash) < 12:
+                return True
+    return False
+
+    ## MAIN FUCTION ##
+###############################################################################
+## PaddleOCR's 'en' detector boxes a whole line at once, so "D386=750" comes ##
+## back glued into one box and read_code_price can't pair a code with its    ##
+## price. The multilingual detector splits per word instead.                 ##
+## det_lang only picks which model dir to load, so pointing det_model_dir at ##
+## the 'ml' model does the same job as editing paddleocr's source - and a    ##
+## pip reinstall can't wipe it out.                                          ##
+###############################################################################
+ml_det_model = Path(BASE_DIR) / 'whl' / 'det' / 'ml' / 'Multilingual_PP-OCRv3_det_infer'
+
+# det_url still points at the 'en' model, so if this dir is ever missing
+# PaddleOCR downloads the wrong detector into it instead of failing.
+assert ml_det_model.is_dir(), f'multilingual detection model missing: {ml_det_model}'
+
+ocr = PaddleOCR(lang='en', show_log=False, det_model_dir=str(ml_det_model))
 
 # batch_resize_imgs return path of the result folder
 imgs_dir = batch_resize_imgs(dir_path, img_size)
 listing = []
 code_repeat = {}
-for img in imgs_dir.iterdir():
-    print(img)
+
+# for img in sorted(imgs_dir.iterdir()):
+#     print(img)
+#     if (img.suffix == '.xlsx'):
+#         continue
+
+#     cp_list = read_code_price(img, code_prefix, ocr)
+#     code_list = [code for code, price in cp_list]
+
+#     # image have code(s) --> rename img, create caption(s), put info in listing
+#     if cp_list:
+#         img = img_rename(img, code_list)
+#         if ' copy' not in img.stem:  # non duplicate img file
+#             if AI_gen_text:
+#                 # <---- create dummy caption for testing change to False in real work
+#                 caption_dict = create_caption(img, code_list, dummy=False)
+
+#             for code, price in cp_list:
+#                 if (code not in code_repeat.keys()):
+#                     code_repeat[code] = 1
+#                     new_code = code
+#                 else:
+#                     code_repeat[code] += 1
+#                     new_code = code + '#' + str(code_repeat[code])
+#                     new_file_path = img.parent / \
+#                         img.name.replace('*', '').replace(code, new_code)
+#                     img = img.rename(str(new_file_path))
+
+#                 if AI_gen_text:
+#                     listing.append([new_code, caption_dict[code], price])
+#                 else:
+#                     listing.append([new_code, f'สินค้า {new_code} ', price])
+#     # image doesn't contain code --> ignore
+#     else:
+#         continue
+
+'''
+    dict of {code: imghash}
+
+    for code in code_list
+        for # in repeat
+            if imghash == hash_dict[code]
+                ignorethisfile
+
+    rename file plus latest hashtag
+    add to hash_dict [actual_code] = hash
+
+    '''
+img_hash = {}
+
+for img in sorted(imgs_dir.iterdir()):
+    print('[READING]',img.name)
     if (img.suffix == '.xlsx'):
         continue
 
     cp_list = read_code_price(img, code_prefix, ocr)
-    code_list = [code for code, price in cp_list]
+    # sort by code
+    cp_list = natsorted(cp_list, key=lambda x: x[0])
 
-    # image have code(s) --> rename img, create caption(s), put info in listing
     if cp_list:
-        img = img_rename(img, code_list)
-        if ' copy' not in img.stem:  # non duplicate img file
-            # <---- create dummy caption for testing change to False in real work
-            caption_dict = create_caption(img, code_list, dummy=False)
-            for code, price in cp_list:
-                if (code not in code_repeat.keys()):
-                    code_repeat[code] = 1
-                    new_code = code
-                else:
-                    code_repeat[code] += 1
-                    new_code = code + '_' + str(code_repeat[code])
-                    new_file_path = img.parent / \
-                        img.name.replace('*', '').replace(code, new_code)
-                    img = img.rename(str(new_file_path))
+        # duplicate image ignore
+        cur_img_hash = imagehash.average_hash(Image.open(img))
+        if is_duplicate(cur_img_hash, cp_list, img_hash, code_repeat):
+            print("[INFO] : duplicate image.. skipping file")
+            continue
 
-                listing.append([new_code, caption_dict[code], price])
+        for i in range(len(cp_list)):
+            code = cp_list[i][0]
+            price = cp_list[i][1]
+            # if code already repeat +1 if not create 0+1
+            code_repeat[code] = code_repeat.get(code, 0) + 1
+            if code_repeat[code] == 1:
+                code_str = code
+            else:
+                code_str = f'{code}#{code_repeat[code]}'
+            cp_list[i][0] = code_str
+            img_hash[code_str] = cur_img_hash
+            listing.append([code_str, f'สินค้า {code_str} ', price])
+            print('list appended: ', [code_str, f'สินค้า {code_str} ', price])
+
+        img_file_name = str(
+            img.parent / ('_'.join(c for c, _ in cp_list) + img.suffix))
+
+        print(f'[INFO] Exporting.. {img_file_name}')
+        img.rename(img_file_name)
+
     # image doesn't contain code --> ignore
     else:
+        print("[INFO] : No code.. skipping file")
         continue
 
-# EXCEL PART
+    # EXCEL PART
 path_temp_xls = Path('./stock_template.xlsx')
 path_result_xls = imgs_dir / \
     ('stock_' + datetime.now().strftime(r'%d%m%y_%H%M%S') + '.xlsx')
@@ -357,7 +455,8 @@ listing = natsorted(listing, key=lambda y: y[0])
 
 for info in listing:
     # stock_name is hard coded for sake of testing you can make it user input
-    stock_code = f'{stock_name}{stock_no:04}'
+    # stock_code = f'{stock_name}{stock_no:04}'
+    stock_code = f'{stock_name}-{info[0]}'
     # A:stock_code B:sale_code C:caption E:count(default=10) F:price
     row_val = {
         'A': stock_code,
@@ -367,25 +466,6 @@ for info in listing:
         'F': info[2],
     }
     ws.append(row_val)
-    stock_no += 1
-
-    # check_info = {
-    #     'row': ws.max_row,
-    #     'col': [],
-    #     'img': img_name
-    # }
-    # # check to see if this row need manual work
-    # if row_val['B'] == None:
-    #     check_info["col"].append('B')
-    # if row_val['F'] == None or int(row_val['F']) > price_check:
-    #     check_info["col"].append('F')
-    # # if manual needed put it queue
-    # if len(check_info["col"] > 0):
-    #     check_needed.append(check_info)
-    #     # TODO
-    #     # if GUI not running ----> run it
-    #     gui_check()
-    #     # let user check while automation is running
-
+    # stock_no += 1
 
 wb.save(path_result_xls)
